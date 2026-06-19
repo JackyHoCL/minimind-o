@@ -52,6 +52,7 @@ def log_model_params(model, ignore_patterns=['audio_encoder', 'vision_encoder'])
     def should_count(n): return not any(p in n for p in ignore_patterns)
     total = sum(p.numel() for n, p in model.named_parameters() if should_count(n)) / 1e6
     cfg = model.config
+    # Support both MiniMind-O and QwenOmni config styles
     n_routed = getattr(cfg, 'n_routed_experts', getattr(cfg, 'num_experts', 0))
     n_active = getattr(cfg, 'num_experts_per_tok', 0)
     n_shared = getattr(cfg, 'n_shared_experts', 0)
@@ -61,6 +62,81 @@ def log_model_params(model, ignore_patterns=['audio_encoder', 'vision_encoder'])
     active = base + (expert * n_active) + (shared_expert * n_shared)
     if active < total: Logger(f'Model Params: {total:.2f}M-A{active:.2f}M')
     else: Logger(f'Model Params: {total:.2f}M')
+    # Print trainable vs frozen breakdown
+    trainable = sum(p.numel() for n, p in model.named_parameters() if should_count(n) and p.requires_grad) / 1e6
+    frozen = sum(p.numel() for n, p in model.named_parameters() if should_count(n) and not p.requires_grad) / 1e6
+    Logger(f'Trainable: {trainable:.2f}M | Frozen: {frozen:.2f}M')
+
+
+def init_qwen_omni_model(omni_config, tokenizer=None, from_weight='qwen',
+                          audio_encoder_path=None, vision_model_path=None,
+                          save_dir='../out', device='cuda', freeze_backbone='all',
+                          from_resume=0):
+    """Initialize Qwen3.5-based Omni model.
+
+    Args:
+        omni_config: QwenOmniConfig instance
+        tokenizer: Qwen3_5Tokenizer (or None to auto-load from config.qwen_model)
+        from_weight: 'qwen' loads Qwen3.5 base, 'sft_omni' loads existing checkpoint, 'none' = random init
+        audio_encoder_path: path to SenseVoice or Qwen3-ASR preprocessor
+        vision_model_path: path to SigLIP2 vision model
+        save_dir: directory for weight files
+        device: device to load model on
+        freeze_backbone: 'all' = freeze thinker+encoder, 'none' = full training
+        from_resume: 1 = resume from checkpoint
+    """
+    from model.model_qwen_omni import QwenOmniModel
+
+    if tokenizer is None:
+        tokenizer = AutoTokenizer.from_pretrained(omni_config.qwen_model, trust_remote_code=True)
+
+    model = QwenOmniModel(
+        omni_config, tokenizer=tokenizer,
+        audio_encoder_path=audio_encoder_path,
+        vision_encoder_path=vision_model_path,
+    )
+
+    if from_weight == 'qwen':
+        # Qwen3.5 weights loaded in QwenOmniModel constructor
+        Logger(f'Qwen3.5 base weights loaded from: {omni_config.qwen_model}')
+    elif from_weight == 'sft_omni':
+        # Load existing MiniMind-O checkpoint (for continuation training)
+        moe_suffix = '_moe' if omni_config.use_moe else ''
+        weight_path = f'{save_dir}/sft_omni_{omni_config.hidden_size}{moe_suffix}.pth'
+        if os.path.exists(weight_path):
+            weights = torch.load(weight_path, map_location=device)
+            param_shapes = {k: v.shape for k, v in model.named_parameters()}
+            incompatible = {k for k, v in weights.items() if k in param_shapes and v.shape != param_shapes[k]}
+            if incompatible:
+                Logger(f'跳过shape不匹配的权重: {incompatible}')
+                weights = {k: v for k, v in weights.items() if k not in incompatible}
+            model.load_state_dict(weights, strict=False)
+            Logger(f'已加载权重: {weight_path}')
+        else:
+            Logger(f'Checkpoint not found: {weight_path}, using base Qwen3.5 weights')
+    elif from_weight == 'none':
+        Logger('No weights loaded — using random initialization')
+
+    # Freeze strategy: only train talker/audio_proj/vision_proj by default
+    if freeze_backbone == 'all':
+        for p in model.thinker.parameters():
+            p.requires_grad = False
+        if model.audio_encoder is not None:
+            for p in model.audio_encoder.parameters():
+                p.requires_grad = False
+        if model.vision_encoder is not None:
+            for p in model.vision_encoder.parameters():
+                p.requires_grad = False
+        Logger('Freezing: thinker + audio_encoder + vision_encoder (only talker/projectors trainable)')
+    elif freeze_backbone == 'last1':
+        for p in model.thinker.parameters():
+            p.requires_grad = False
+        last_layer_idx = len(model.thinker.layers) - 1
+        for p in model.thinker.layers[last_layer_idx].parameters():
+            p.requires_grad = True
+        Logger(f'Freezing all thinker except last layer ({last_layer_idx})')
+
+    return model.to(device), tokenizer
 
 
 def init_omni_model(omni_config, from_weight='full_sft', tokenizer_path='../model', audio_encoder_path='../model/SenseVoiceSmall', vision_model_path='../model/siglip2-base-p32-256-ve', save_dir='../out', device='cuda', freeze_backbone='none', from_resume=0):

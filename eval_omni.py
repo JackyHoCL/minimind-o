@@ -15,24 +15,54 @@ warnings.filterwarnings('ignore')
 
 
 def init_model(args):
-    tokenizer = AutoTokenizer.from_pretrained(args.load_from)
-    if 'model' in args.load_from:
-        moe_suffix = '_moe' if args.use_moe else ''
-        ckp = f'./{args.save_dir}/{args.weight}_{args.hidden_size}{moe_suffix}.pth'
-        model = MiniMindOmni(
-            OmniConfig(
-                hidden_size=args.hidden_size, 
-                num_hidden_layers=args.num_hidden_layers, 
-                use_moe=bool(args.use_moe)
+    if args.model_type == 'qwen':
+        from model.model_qwen_omni import QwenOmniModel, QwenOmniConfig
+        from transformers import AutoTokenizer
+        
+        tokenizer = AutoTokenizer.from_pretrained(args.qwen_model, trust_remote_code=True)
+        
+        # Determine audio encoder path
+        if args.audio_encoder == 'sensevoice':
+            enc_path = "./model/SenseVoiceSmall"
+        else:
+            enc_path = args.qwen_model
+            
+        model = QwenOmniModel(
+            QwenOmniConfig(
+                qwen_model=args.qwen_model,
+                audio_encoder_type=args.audio_encoder,
+                audio_encoder_path=enc_path,
+                vision_encoder_path="./model/siglip2-base-p32-256-ve",
+                hidden_size=1024,
+                talker_hidden_size=1024,
+                num_hidden_layers=24,
+                num_talker_hidden_layers=4,
+                bridge_layer=11,
             ),
-            audio_encoder_path="./model/SenseVoiceSmall",
-            vision_model_path="./model/siglip2-base-p32-256-ve"
+            tokenizer=tokenizer,
         )
+        
+        ckp = f'./{args.save_dir}/{args.weight}_1024.pth'
         model.load_state_dict(torch.load(ckp, map_location=args.device), strict=False)
     else:
-        model = AutoModelForCausalLM.from_pretrained(args.load_from, trust_remote_code=True)
-        model.audio_encoder, model.audio_processor = MiniMindOmni.load_sensevoice("./model/SenseVoiceSmall")
-        model.vision_encoder, model.vision_processor = MiniMindOmni.load_vision("./model/siglip2-base-p32-256-ve")
+        tokenizer = AutoTokenizer.from_pretrained(args.load_from)
+        if 'model' in args.load_from:
+            moe_suffix = '_moe' if args.use_moe else ''
+            ckp = f'./{args.save_dir}/{args.weight}_{args.hidden_size}{moe_suffix}.pth'
+            model = MiniMindOmni(
+                OmniConfig(
+                    hidden_size=args.hidden_size, 
+                    num_hidden_layers=args.num_hidden_layers, 
+                    use_moe=bool(args.use_moe)
+                ),
+                audio_encoder_path="./model/SenseVoiceSmall",
+                vision_model_path="./model/siglip2-base-p32-256-ve"
+            )
+            model.load_state_dict(torch.load(ckp, map_location=args.device), strict=False)
+        else:
+            model = AutoModelForCausalLM.from_pretrained(args.load_from, trust_remote_code=True)
+            model.audio_encoder, model.audio_processor = MiniMindOmni.load_sensevoice("./model/SenseVoiceSmall")
+            model.vision_encoder, model.vision_processor = MiniMindOmni.load_vision("./model/siglip2-base-p32-256-ve")
     log_model_params(model)
     if model.audio_encoder is not None: model.audio_encoder.to(args.device)
     if model.vision_encoder is not None: model.vision_encoder.to(args.device)
@@ -106,6 +136,9 @@ def main():
     parser.add_argument('--decode_audio', default=1, type=int, help="是否解码音频输出（0=否，1=是）")
     parser.add_argument('--mode', default='0', type=str, help="评估模式：-1=all 0=text 1=multi 2=audio 3=clone 4=image 5=mix（逗号组合，如 2,5）")
     parser.add_argument('--prompt_lang', default=0, type=int, choices=[0, 1, 2], help="问题语言：0=英文 1=中文 2=英文+中文")
+    parser.add_argument('--model_type', default='minimind', type=str, choices=['minimind', 'qwen'], help="模型类型")
+    parser.add_argument('--qwen_model', default='Qwen/Qwen3.5-0.8B', type=str, help="Qwen模型HF ID")
+    parser.add_argument('--audio_encoder', default='sensevoice', type=str, choices=['sensevoice', 'qwen3-asr'], help="音频编码器")
     args = parser.parse_args()
     modes = set(args.mode.replace(',', '').replace('-1', '012345'))
     

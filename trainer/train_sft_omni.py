@@ -165,6 +165,9 @@ if __name__ == "__main__":
     parser.add_argument("--use_wandb", action="store_true", help="是否使用wandb")
     parser.add_argument("--wandb_project", type=str, default="MiniMind-O-SFT", help="wandb项目名")
     parser.add_argument("--use_compile", default=0, type=int, choices=[0, 1], help="是否使用torch.compile加速（0=否，1=是）")
+    parser.add_argument('--model_type', default='minimind', type=str, choices=['minimind', 'qwen'], help="模型类型: minimind=MiniMind-O基座, qwen=Qwen3.5基座")
+    parser.add_argument('--qwen_model', default='Qwen/Qwen3.5-0.8B', type=str, help="Qwen模型HF ID (仅model_type=qwen时使用)")
+    parser.add_argument('--audio_encoder', default='sensevoice', type=str, choices=['sensevoice', 'qwen3-asr'], help="音频编码器: sensevoice=SenseVoice-Small, qwen3-asr=WhisperFeatureExtractor+Conformer")
     args = parser.parse_args()
 
     # ========== 1. 初始化环境和随机种子 ==========
@@ -175,11 +178,34 @@ if __name__ == "__main__":
     
     # ========== 2. 配置目录、模型参数、检查ckp ==========
     os.makedirs(args.save_dir, exist_ok=True)
-    omni_config = OmniConfig(
-        hidden_size=args.hidden_size, 
-        num_hidden_layers=args.num_hidden_layers, 
-        use_moe=bool(args.use_moe)
-    )
+    
+    if args.model_type == 'qwen':
+        from model.model_qwen_omni import QwenOmniConfig
+        # Map audio_encoder arg to config
+        encoder_type = args.audio_encoder
+        encoder_path = args.audio_encoder_dir if encoder_type == 'sensevoice' else args.qwen_model
+        omni_config = QwenOmniConfig(
+            qwen_model=args.qwen_model,
+            audio_encoder_type=encoder_type,
+            audio_encoder_path=encoder_path,
+            vision_encoder_path=args.vision_dir,
+            hidden_size=1024,
+            talker_hidden_size=1024,
+            num_hidden_layers=24,
+            num_talker_hidden_layers=4,
+            bridge_layer=11,  # 24 // 2 - 1
+            use_moe=bool(args.use_moe),
+        )
+        # Override from_weight for Qwen
+        qwen_from_weight = 'qwen' if args.from_weight == 'llm' else args.from_weight
+    else:
+        omni_config = OmniConfig(
+            hidden_size=args.hidden_size, 
+            num_hidden_layers=args.num_hidden_layers, 
+            use_moe=bool(args.use_moe)
+        )
+        qwen_from_weight = args.from_weight
+    
     ckp_data = omni_checkpoint(omni_config, weight=args.save_weight, save_dir='../checkpoints') if args.from_resume==1 else None
     
     # ========== 3. 设置混合精度 ==========
@@ -197,11 +223,26 @@ if __name__ == "__main__":
         wandb.init(project=args.wandb_project, name=wandb_run_name, id=wandb_id, resume=resume)
     
     # ========== 5. 定义模型、数据、优化器 ==========
-    model, tokenizer = init_omni_model(omni_config, from_weight=args.from_weight,
-                                        audio_encoder_path=args.audio_encoder_dir,
-                                        vision_model_path=args.vision_dir,
-                                        save_dir=args.save_dir, device=args.device,
-                                        freeze_backbone=args.freeze_backbone, from_resume=args.from_resume)
+    if args.model_type == 'qwen':
+        from trainer.trainer_utils import init_qwen_omni_model
+        # Audio encoder path depends on type
+        if args.audio_encoder == 'sensevoice':
+            enc_path = args.audio_encoder_dir
+        else:
+            enc_path = args.qwen_model
+        model, tokenizer = init_qwen_omni_model(
+            omni_config, from_weight=qwen_from_weight,
+            audio_encoder_path=enc_path,
+            vision_model_path=args.vision_dir,
+            save_dir=args.save_dir, device=args.device,
+            freeze_backbone=args.freeze_backbone, from_resume=args.from_resume,
+        )
+    else:
+        model, tokenizer = init_omni_model(omni_config, from_weight=qwen_from_weight,
+                                            audio_encoder_path=args.audio_encoder_dir,
+                                            vision_model_path=args.vision_dir,
+                                            save_dir=args.save_dir, device=args.device,
+                                            freeze_backbone=args.freeze_backbone, from_resume=args.from_resume)
     
     if args.use_compile == 1:
         model = torch.compile(model)

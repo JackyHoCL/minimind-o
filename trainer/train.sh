@@ -23,3 +23,17 @@
 CUDA_VISIBLE_DEVICES=0 torchrun --master_port 29560 --nproc_per_node 1 train_sft_omni.py --learning_rate 5e-4 --data_path ../dataset/sft_t2a_mini.parquet --epochs 1 --batch_size 40 --use_compile 1 --from_weight llm --save_weight sft_zero --max_seq_len 512 --use_wandb --use_moe 0 # epochs * 60min
 CUDA_VISIBLE_DEVICES=0 torchrun --master_port 29560 --nproc_per_node 1 train_sft_omni.py --learning_rate 5e-4 --data_path ../dataset/sft_a2a_mini.parquet --epochs 1 --batch_size 40 --use_compile 0 --from_weight sft_zero --save_weight sft_zero --max_seq_len 640 --mode audio_proj --use_wandb --use_moe 0 # epochs * 15min
 CUDA_VISIBLE_DEVICES=0 torchrun --master_port 29560 --nproc_per_node 1 train_sft_omni.py --learning_rate 2e-5 --data_path ../dataset/sft_a2a_mini.parquet --epochs 1 --batch_size 16 --use_compile 0 --from_weight sft_zero --save_weight sft_zero --max_seq_len 768 --use_wandb --use_moe 0 # epochs * 15min
+
+
+# ==================== Qwen3.5 0.8B mini pipeline ====================
+# Uses Qwen3.5-0.8B as Thinker (frozen) + trainable Talker
+# Note: hidden_size=1024 for Qwen3.5, use smaller batch size due to larger model
+# Phase 1: T2A — Text to Audio with Qwen3.5 Thinker
+# CUDA_VISIBLE_DEVICES=0 torchrun --master_port 29561 --nproc_per_node 1 train_sft_omni.py --model_type qwen --qwen_model Qwen/Qwen3.5-0.8B --audio_encoder sensevoice --data_path ../dataset/sft_t2a_mini.parquet --epochs 3 --batch_size 8 --max_seq_len 1024 --from_weight qwen --save_weight sft_qwen_omni --learning_rate 5e-5 --freeze_backbone all --use_compile 0
+# Phase 2: A2A — Audio to Audio (add speech input)
+# CUDA_VISIBLE_DEVICES=0 torchrun --master_port 29561 --nproc_per_node 1 train_sft_omni.py --model_type qwen --qwen_model Qwen/Qwen3.5-0.8B --audio_encoder sensevoice --data_path ../dataset/sft_a2a_mini.parquet --epochs 2 --batch_size 4 --max_seq_len 1280 --from_weight sft_qwen_omni --save_weight sft_qwen_omni --learning_rate 2e-5 --freeze_backbone all --use_compile 0
+
+# ==================== Qwen3.5 0.8B + Qwen3-ASR pipeline ===
+# Uses WhisperFeatureExtractor + conformer encoder (Qwen3-ASR style) for audio encoding
+# Phase 1: T2A with Qwen3-ASR audio encoder
+# CUDA_VISIBLE_DEVICES=0 torchrun --master_port 29562 --nproc_per_node 1 train_sft_omni.py --model_type qwen --qwen_model Qwen/Qwen3.5-0.8B --audio_encoder qwen3-asr --data_path ../dataset/sft_t2a_mini.parquet --epochs 3 --batch_size 4 --max_seq_len 1024 --from_weight qwen --save_weight sft_qwen_omni_a --learning_rate 5e-5 --freeze_backbone all --use_compile 0
