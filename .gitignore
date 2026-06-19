@@ -5,4 +5,9 @@ __pycache__/
 .cursor/
 .claude/
 .specstory/
+*.parquet
+*.mp3
+*.pth
+model/*
 .env
+*.msc
