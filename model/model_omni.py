@@ -1,3 +1,99 @@
+# ══════════════════════════════════════════════════════════════════════════════
+# MiniMind-Omni: 多模态模型 (Text + Audio + Image)
+# MiniMind-Omni: Multi-Modal Model (Text + Audio + Image)
+#
+# ── 整体架构 / Overall Architecture ──
+#
+#   ┌──────────────────────────────────────────────────────────────────┐
+#   │  MiniMindOmni 前向传播流程 / Forward Pass Flow:                  │
+#   │                                                                  │
+#   │  text_ids ──▶ embed_tokens ──▶ Dropout ──▶ [hidden_states]      │
+#   │                                               │                  │
+#   │  audio_inputs ──▶ SenseVoice ──▶ audio_proj ──▶ inject_audio     │
+#   │    (fbank)        (encoder)     (MLP)         (replace <pad>)   │
+#   │                                               │                  │
+#   │  pixel_values ──▶ SigLIP2 ──▶ vision_proj ──▶ count_vision      │
+#   │    (image)        (encoder)    (MLP)         (replace <image>)  │
+#   │                                               │                  │
+#   │  ┌───────────────────────────────────────────┘                  │
+#   │  ▼                                                              │
+#   │  hidden_states → N×MiniMindBlock(layers) → [bridge_states]     │
+#   │  bridge 送给 talker 做条件输入 / bridge → talker conditioning   │
+#   │                                               │                  │
+#   │  ┌───────────────────────────────────────────┘                  │
+#   │  ▼                                                              │
+#   │  ├─· thinker: final_norm → lm_head → text_logits                │
+#   │  └─· talker:  embed_proj(bridge) + codec_proj(audio_ids)        │
+#   │                → TalkerModule(layers) → lm_head → audio_logits  │
+#   │                                                                  │
+#   │  返回 / Returns: MoeCausalLMOutputWithPast                       │
+#   │    .logits       = text_logits  (文本预测 / Text prediction)      │
+#   │    .audio_logits = audio_logits (音频预测 / Audio prediction)    │
+#   │    .aux_loss     = MoE 辅助损失 + dummy 梯度                     │
+#   │    .past_key_values = KV 缓存                                    │
+#   └──────────────────────────────────────────────────────────────────┘
+#
+# ── 训练模式 / Training Modes ──
+#   audio_proj (A2A): 训练 audio_proj + talker，冻结 thinker 和 vision
+#   all (T2A):       解冻所有模块联合训练
+#
+# ══════════════════════════════════════════════════════════════════════════════
+# ╔═══════════════════════════════════════════════════════════════════════════╗
+# ║  TODO: 适配其他模型（如 Qwen3-Omni）的改造清单 /                          ║
+# ║  TODO: Adaptation Checklist for Other Models (e.g., Qwen3-Omni)          ║
+# ╠═══════════════════════════════════════════════════════════════════════════╣
+# ║                                                                          ║
+# ║  1. LLM 主干替换 / LLM Backbone Replacement:                             ║
+# ║     - 将 MiniMindForCausalLM 替换为 Qwen2ForCausalLM (from HF)          ║
+# ║     - Replace MiniMindForCausalLM with Qwen2ForCausalLM (from HF)       ║
+# ║     - 修改 hidden_size, num_layers, vocab_size 匹配 Qwen 配置            ║
+# ║     - Modify hidden_size, num_layers, vocab_size to match Qwen config   ║
+# ║     - 注意 Qwen 使用 GQA + SwiGLU + RMSNorm（与 MiniMind 一致）         ║
+# ║     - Note: Qwen uses GQA + SwiGLU + RMSNorm (same as MiniMind)        ║
+# ║                                                                          ║
+# ║  2. 音频编解码器替换 / Audio Codec Replacement:                           ║
+# ║     - Mimi (当前) → DAC / EnCodec / Bark codec                          ║
+# ║     - Mimi (current) → DAC / EnCodec / Bark codec                       ║
+# ║     - 需修改: audio_vocab_size, num_codebooks, frame_rate               ║
+# ║     - Need to modify: audio_vocab_size, num_codebooks, frame_rate       ║
+# ║     - TalkerHead 的 num_layers 可能需要调整                              ║
+# ║     - TalkerHead num_layers may need adjustment                         ║
+# ║                                                                          ║
+# ║  3. 音频编码器替换 / Audio Encoder Replacement:                           ║
+# ║     - SenseVoice (当前) → Qwen3-ASR / Whisper / WavLM                  ║
+# ║     - SenseVoice (current) → Qwen3-ASR / Whisper / WavLM               ║
+# ║     - 需修改: audio_proj 的 in_dim（特征维度可能不同）                   ║
+# ║     - Need to modify: audio_proj in_dim (feature dim may differ)        ║
+# ║     - SenseVoice 输出 560-dim, Whisper 输出 80-dim, WavLM 输出 1024    ║
+# ║     - SenseVoice: 560-dim, Whisper: 80-dim, WavLM: 1024-dim            ║
+# ║                                                                          ║
+# ║  4. 视觉编码器替换 / Vision Encoder Replacement:                         ║
+# ║     - SigLIP2 (当前) → CLIP / SigLIP2-Large / InternViT               ║
+# ║     - SigLIP2 (current) → CLIP / SigLIP2-Large / InternViT            ║
+# ║     - 需修改: vision_proj 的 in_dim 和 image_token_len                  ║
+# ║     - Need to modify: vision_proj in_dim and image_token_len            ║
+# ║     - 不同编码器输出的 patch 数量不同（SigLIP2=64, CLIP=576 等）       ║
+# ║     - Different encoders output different patch counts                  ║
+# ║                                                                          ║
+# ║  5. 多模态输入扩展 / Multi-Modal Input Extensions:                       ║
+# ║     - 添加视频输入: 需要新的 VideoEncoder + video_proj                  ║
+# ║     - Add video input: need new VideoEncoder + video_proj               ║
+# ║     - 添加音频理解（非Talker输出）: 用 audio_proj 注入                  ║
+# ║     - Add audio understanding: inject via audio_proj                    ║
+# ║     - Qwen3-Omni 使用 3D-RoPE 处理视频时空位置                         ║
+# ║     - Qwen3-Omni uses 3D-RoPE for video spatio-temporal positions       ║
+# ║                                                                          ║
+# ║  6. 序列格式修改 / Sequence Format Changes:                              ║
+# ║     - 当前 9-channel 输入需要适配新模型的 token 格式                    ║
+# ║     - Current 9-channel input needs adaptation to new model format      ║
+# ║     - Qwen 使用 chat_template，需对齐 token ID                         ║
+# ║     - Qwen uses chat_template, need to align token IDs                  ║
+# ║     - image_token, audio_token 的 ID 需要匹配新 tokenizer              ║
+# ║     - image_token, audio_token IDs need to match new tokenizer          ║
+# ║                                                                          ║
+# ╚═══════════════════════════════════════════════════════════════════════════╝
+# ══════════════════════════════════════════════════════════════════════════════
+
 import os, math, torch, soundfile as sf, librosa, warnings, numpy as np, onnxruntime as ort, logging, contextlib, io
 from types import SimpleNamespace
 from torch import nn
@@ -8,6 +104,19 @@ from .model_minimind import *
 
 
 class OmniConfig(MiniMindConfig):
+    """
+    MiniMind-Omni 配置 / Multi-Modal Configuration
+    
+    继承 MiniMindConfig，增加多模态参数。
+    Extends MiniMindConfig with multi-modal parameters.
+    
+    关键参数 / Key Params:
+        num_talker_hidden_layers: Talker 中 Transformer 层数 (默认 4)
+        talker_hidden_size:       Talker 隐藏维度 (默认 768)
+        bridge_layer:             Thinker 中哪一层输出送给 Talker (默认中间层-1)
+        audio_vocab_size:         Mimi codec 词汇量 (2048 codes + 64 special)
+        spk_emb_size:             说话人嵌入维度 (默认 192)
+    """
     model_type = "minimind-o"
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -21,7 +130,7 @@ class OmniConfig(MiniMindConfig):
         self.audio_stop_token = kwargs.get("audio_stop_token", 2050)
         self.audio_spk_token = kwargs.get("audio_spk_token", 2051)
         self.spk_emb_size = kwargs.get("spk_emb_size", 192)
-        self.think_end_ids = kwargs.get("think_end_ids", [26, 234, 234]) # </think>\n\n
+        self.think_end_ids = kwargs.get("think_end_ids", [26, 234, 234]) # </think>\n\n (MiniMind tokenizer)
         self.image_ids = kwargs.get("image_ids", [12]) # "<|image_pad|>" token id
         self.image_special_token = kwargs.get("image_special_token", "<|image_pad|>")
         self.image_hidden_size = kwargs.get("image_hidden_size", 768)
@@ -29,6 +138,12 @@ class OmniConfig(MiniMindConfig):
         self.bridge_layer = kwargs.get("bridge_layer", self.num_hidden_layers // 2 - 1)
 
 class MMAudioProjector(nn.Module):
+    """
+    音频投影器: SenseVoice 特征 → thinker hidden dim
+    Audio Projector: SenseVoice features → thinker hidden dim
+    
+    结构 / Structure: LayerNorm → Linear → GELU → Linear
+    """
     def __init__(self, in_dim, out_dim):
         super().__init__()
         self.mlp = nn.Sequential(
@@ -42,6 +157,11 @@ class MMAudioProjector(nn.Module):
 
 
 class MMVisionProjector(nn.Module):
+    """
+    视觉投影器: SigLIP2 特征 → thinker hidden dim
+    Vision Projector: SigLIP2 features → thinker hidden dim
+    结构同音频投影器 / Same structure as audio projector
+    """
     def __init__(self, in_dim, out_dim, source_tokens=64, target_tokens=64):
         super().__init__()
         self.mlp = nn.Sequential(
@@ -55,6 +175,17 @@ class MMVisionProjector(nn.Module):
 
 
 class TalkerHead(nn.Module):
+    """
+    Talker 输出头: 8 层并列预测 / 8 parallel prediction heads
+    
+    结构 / Structure:
+        base:      Linear(in, out)  — 共享基础层 / Shared base
+        adapters:  8× [Linear→GELU→Linear]  — 每层独立适配器
+        output:    [base_out + adapter_i(x) for i in range(8)]
+    
+    TODO: 如果换其他音频编解码器（如 DAC），num_layers 可能不同
+    TODO: If switching codecs, num_layers may differ
+    """
     def __init__(self, in_features, out_features, num_layers=8, rank=256):
         super().__init__()
         self.num_layers = num_layers
@@ -66,6 +197,12 @@ class TalkerHead(nn.Module):
 
 
 class TalkerEmbedding(nn.Module):
+    """
+    Talker 输入嵌入: 8 层并列 token → hidden / 8 parallel token → hidden
+    
+    均值融合: 8 层嵌入取平均 / Average pooling over 8 codebook layers
+    每层: base_embed + adapter_i(token_i)
+    """
     def __init__(self, num_embeddings, embedding_dim, num_layers=8, rank=256):
         super().__init__()
         self.num_layers = num_layers
@@ -76,6 +213,17 @@ class TalkerEmbedding(nn.Module):
         return sum(base_out[:, i, :] + self.adapters[i](x[:, i, :]) for i in range(len(self.adapters))) / self.num_layers
 
 class SenseVoiceAudioProcessor:
+    """
+    SenseVoice 音频处理器 (适配 HuggingFace 接口)
+    SenseVoice Audio Processor (HF-compatible wrapper)
+    
+    将 wav → fbank (T, 560) 特征
+    560 = 80 mel bands × 7 frames (LFR stacking)
+    
+    返回 SimpleNamespace: {input_features, attention_mask}
+    兼容 HuggingFace feature extractor 接口签名
+    Compatible with HF feature extractor API shape
+    """
     def __init__(self, frontend): self.frontend = frontend
     def __call__(self, wav, sampling_rate=16000, return_tensors="pt", return_attention_mask=True, **kwargs):
         if isinstance(wav, np.ndarray): wav = torch.from_numpy(wav).float()
@@ -86,6 +234,25 @@ class SenseVoiceAudioProcessor:
 
 
 class TalkerModule(nn.Module):
+    """
+    音频解码器 / Audio Decoder Module
+    
+    输入融合 / Input Fusion:
+        hidden_states = embed_proj(bridge) * text_scale
+                      + codec_proj(audio_emb) * audio_scale
+                      + spk_proj(spk_emb)  (如果 spk token 存在)
+        
+        text_scale 初始 3.0, audio_scale 初始 1.0 → 文本占主导
+        text_scale=3.0, audio_scale=1.0 initially → text-dominated
+        
+    结构 / Structure:
+        TalkerEmbedding → codec_proj → + → N×MiniMindBlock → norm → TalkerHead
+                                            ↑
+                                    embed_proj(bridge)
+                                    
+    TODO: 升级到 Qwen3.5 时，TalkerModule 可以复用 thinker 的 Transformer 层
+    TODO: When upgrading to Qwen3.5, consider reusing thinker's transformer layers
+    """
     def __init__(self, config):
         super().__init__()
         self.talker_config = MiniMindConfig(hidden_size=config.talker_hidden_size, use_moe=config.use_moe)
@@ -122,6 +289,21 @@ class MiniMindOmni(MiniMindForCausalLM):
 
     @staticmethod
     def load_sensevoice(path):
+        """
+        加载 SenseVoice 音频编码器 / Load SenseVoice audio encoder.
+        
+        SenseVoiceSmall: Conformer encoder (约 24M 参数) + LFR frontend
+        输出特征: 每帧 560 维 (80 mel × 7 LFR stack)
+        
+        编码器被冻结 (requires_grad=False, eval mode, float32)
+        只在 CPU 加载（再 .to(device)）
+        在 __init__ 中，然后按需放在 GPU 上
+        Encoder is frozen (no grad, eval, fp32).
+        Loaded on CPU first, then moved to GPU in __init__.
+        
+        TODO: 替换为 Qwen3-ASR Conformer 时，代码类似
+        TODO: Qwen3-ASR Conformer loading is similar
+        """
         if not os.path.exists(path):
             warnings.warn(f"[MiniMindOmni] SenseVoice path not found: {path}")
             return None, None
@@ -136,6 +318,19 @@ class MiniMindOmni(MiniMindForCausalLM):
 
     @torch.compiler.disable
     def encode_audio_inputs(self, audio_inputs, audio_lens=None):
+        """
+        编码音频: fbank → SenseVoice → audio_proj → thinker hidden states
+        Encode audio: fbank → SenseVoice → audio_proj → thinker hidden dim
+        
+        每个样本输出一个 2D tensor: (T_proj, hidden_size)
+        掩码处理: 无音频样本输出 None
+        Mask handling: samples without audio → None in output list
+        
+        TODO: 替换为 Qwen3-ASR Conformer 后，输出形状从 (T, 560) 变 (T, 80)
+        TODO: Qwen3-ASR output shape: (T, 80) instead of (T, 560)
+        TODO: 需要调整 audio_proj 的 in_dim
+        TODO: Adjust audio_proj in_dim accordingly
+        """
         if (audio_inputs is None) or (self.audio_encoder is None) or (not audio_inputs.any()): return None
         batch_mask = audio_inputs.flatten(1).any(1)
         enc_dtype = next(self.audio_encoder.parameters()).dtype
@@ -159,6 +354,18 @@ class MiniMindOmni(MiniMindForCausalLM):
 
     @torch.compiler.disable
     def inject_audio_features(self, tokens, h, audio_feats, seqlen):
+        """
+        在 hidden_states 中，用投影后的音频特征替换 <|audio_pad|> token 位置。
+        Replace <|audio_pad|> token positions with projected audio features.
+        
+        每个样本独立处理: 将连续的 audio_pad token 替换为对应长度的音频特征。
+        如果音频特征用完 (af=None)，后面的 pad token 保持不变。
+        Each sample processed independently: replace consecutive audio_pad tokens
+        with corresponding audio features. If audio features exhausted, leave rest.
+        
+        TODO: 如果用 inputs_embeds 方式注入（QwenOmniModel），需改此方法
+        TODO: If switching to inputs_embeds injection (QwenOmniModel), rewrite this
+        """
         if audio_feats is None or not self.config.audio_ids:
             return h
         marker = self.config.audio_ids[0]
@@ -243,6 +450,26 @@ class MiniMindOmni(MiniMindForCausalLM):
         return torch.stack(out)
 
     def forward(self, input_ids, attention_mask=None, past_key_values=None, use_cache=False, logits_to_keep=0, audio_inputs=None, audio_lens=None, pixel_values=None, **args):
+        """
+        MiniMindOmni 前向传播 / Forward Pass
+        
+        流程 / Flow:
+        1. 解析 9 路输入 → text_ids + audio_ids
+        2. Text embedding → hidden_states
+        3. 注入音频特征 (替换 audio_pad token)
+        4. 注入视觉特征 (替换 image_pad token)
+        5. 通过 thinker (N×MiniMindBlock) → bridge_states (中间层) + h_thinker (最终层)
+        6. Talker 融合 bridge + audio codes → talker Transformer → audio logits
+        7. Text logits = lm_head(h_thinker), Audio logits = TalkerHead(h_talker)
+        
+        参数 / Args:
+            input_ids: (B, T) 或 (B, 9, T) — 9 路 = 8 audio + 1 text
+            audio_inputs: (B, 1, T_fbank, 560) 音频 fbank
+            pixel_values: 图像输入
+            
+        TODO: 升级 Qwen 后，vision 部分用 Qwen2VL 的 RoPE-3D 实现
+        TODO: Qwen2VL uses 3D-RoPE — check implementation
+        """
         if len(input_ids.shape) == 2:
             batch_size, seq_length = input_ids.shape
             text_ids = input_ids
@@ -395,8 +622,32 @@ class MiniMindOmni(MiniMindForCausalLM):
                 yield None, audio_frame
 
 
-# ==== Realtime VAD (与模型本体零耦合，纯工程层) ====
+# ══════════════════════════════════════════════════════════════════════════════
+# 实时语音活动检测 (VAD) 与对话会话管理
+# Real-time Voice Activity Detection & Session Management
+#
+# 与模型本体零耦合，纯工程层 / Zero coupling with model, pure engineering
+#
+# SileroVAD: ONNX Runtime 推理 / ONNX Runtime inference
+# RealtimeSession: VAD 状态机 + 语音端点检测 + 打断检测
+#                  VAD state machine + endpointing + barge-in detection
+#
+# TODO: 生产环境中可以替换为 WebRTC VAD 以获得更好延迟
+# TODO: Consider WebRTC VAD for lower latency in production
+# ══════════════════════════════════════════════════════════════════════════════
+
 class SileroVAD:
+    """
+    Silero VAD (Voice Activity Detection) — ONNX Runtime 封装
+    
+    一个轻量的 LSTM 模型，判断音频片段是否为"语音"
+    Lightweight LSTM model, outputs speech probability per chunk
+    
+    使用 / Usage:
+        vad = SileroVAD("silero_vad.onnx")
+        prob = vad(chunk)  # 0~1 的概率 / Probability 0~1
+        vad.reset()         # 重置 LSTM 隐状态 / Reset LSTM states
+    """
     def __init__(self, path):
         opts = ort.SessionOptions()
         opts.inter_op_num_threads = opts.intra_op_num_threads = 1
@@ -413,6 +664,23 @@ class SileroVAD:
 
 
 class RealtimeSession:
+    """
+    实时语音会话管理器 / Realtime Voice Session Manager
+    
+    状态机 / State Machine:
+        listening ──▶ speech_start (开始说话) ──▶ speaking
+            ▲                                       │
+            │                                       │ (静音超时)
+            └─────── speech_end ◀───────────────────┘
+            
+        在 generating 状态下检测到语音 → interrupt (打断)
+        If speech detected while generating → interrupt (barge-in)
+        
+    参数:
+        threshold:     VAD 阈值 (默认 0.8)
+        min_speech_ms: 最小语音段长度 (128ms)
+        min_silence_ms: 最小静音段长度 (800ms)，达标后触发 speech_end
+    """
     def __init__(self, vad_path, sr=16000, threshold=0.8, min_speech_ms=128, min_silence_ms=800):
         self.vad, self.sr, self.threshold = SileroVAD(vad_path), sr, threshold
         self.min_speech, self.min_silence = int(sr * min_speech_ms / 1000), int(sr * min_silence_ms / 1000)
@@ -424,6 +692,14 @@ class RealtimeSession:
         self.speech_samples = self.silence_samples = self.tail_silence = 0
 
     def push_chunk(self, chunk, W=1024):
+        """
+        输入音频块，返回状态 / Push audio chunk, return state.
+        
+        返回 / Returns:
+            'listening':  等待语音 / Waiting for speech start
+            'interrupt':  检测到打断 / Barge-in detected
+            'speech_end': 一句话结束 / End of speech
+        """
         for i in range(0, max(len(chunk), 1), W):
             w = chunk[i:i + W]
             if len(w) < W:
@@ -457,6 +733,11 @@ class RealtimeSession:
         return 'listening'
 
     def get_audio(self):
+        """
+        获取缓存的音频数据 / Get buffered audio data.
+        
+        调用后清空 buffer / Clears buffer after reading.
+        """
         audio = np.concatenate(self.buffer) if self.buffer else np.array([], dtype=np.float32)
         self.buffer.clear()
         return audio

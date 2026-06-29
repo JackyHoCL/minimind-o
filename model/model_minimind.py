@@ -1,3 +1,63 @@
+# ══════════════════════════════════════════════════════════════════════════════
+# MiniMind 基础语言模型 / MiniMind Base Language Model
+#
+# ── 模型架构 / Architecture ──
+#   LLaMA-style decoder-only transformer with optional MoE
+#
+#   MiniMindConfig ─── 配置 / Config
+#   RMSNorm ────────── 均方根归一化 / Root Mean Square Normalization
+#   precompute_freqs_cis ── RoPE 位置编码 / Rotary Position Embedding (YaRN)
+#   Attention ──────── 分组查询注意力 / Grouped-Query Attention (GQA)
+#   FeedForward ────── SwiGLU 前馈网络 / SwiGLU Feed-Forward Network
+#   MOEFeedForward ─── 混合专家前馈 / Mixture-of-Experts FFN (Top-k routing)
+#   MiniMindBlock ──── Transformer 块 / Transformer Block (Attn + FFN)
+#   MiniMindModel ──── 主干网络 / Backbone (embed + N blocks + norm)
+#   MiniMindForCausalLM ── 完整语言模型 (含 lm_head + loss + generate)
+#
+# ── 关键特点 / Key Features ──
+#   - Grouped-Query Attention (GQA): num_kv_heads = 4, num_attn_heads = 8
+#   - YaRN (NTK-aware) RoPE scaling: 支持 32K 上下文 / Supports 32K context
+#   - SwiGLU activation: gate_proj * up_proj → silu → down_proj
+#   - MoE (可选): Top-1 routing, 4 experts, load-balancing aux loss
+#   - Weight tying: lm_head.weight = embed_tokens.weight (embedding 共享)
+#   - Flash Attention: 当 seq > 1 且训练/预填充时自动启用
+#
+# ══════════════════════════════════════════════════════════════════════════════
+# ╔═══════════════════════════════════════════════════════════════════════════╗
+# ║  TODO: 替换为其他 LLM 主干 / Replace with Other LLM Backbones:          ║
+# ╠═══════════════════════════════════════════════════════════════════════════╣
+# ║                                                                          ║
+# ║  Option A: 直接使用 HuggingFace 预训练模型                               ║
+# ║  Option A: Use HuggingFace pretrained models directly                   ║
+# ║    - Qwen2ForCausalLM (Qwen2.5, hidden=896/1536/2048/3584/5120...)     ║
+# ║    - LlamaForCausalLM (LLaMA-2/3, hidden=4096/8192)                    ║
+# ║    - MistralForCausalLM (Mistral-7B, hidden=4096)                      ║
+# ║    - PhiForCausalLM (Phi-3, hidden=3072)                                ║
+# ║    代码位置 / Code location: MiniMindForCausalLM.forward()               ║
+# ║    需要修改 / Need to modify:                                             ║
+# ║      1. config_class → 对应模型的 config                                 ║
+# ║      2. __init__ → 用 from_pretrained() 加载                            ║
+# ║      3. forward() → 适配新模型的 forward 签名                            ║
+# ║      4. generate() → 适配新模型的生成接口                                ║
+# ║                                                                          ║
+# ║  Option B: LoRA/QLoRA 高效微调                                          ║
+# ║  Option B: LoRA/QLoRA efficient fine-tuning                             ║
+# ║    - 只训练低秩适配器，冻结原始权重                                      ║
+# ║    - Only train low-rank adapters, freeze original weights              ║
+# ║    - 适合 > 1B 参数的大模型                                              ║
+# ║    - Suitable for models > 1B parameters                                ║
+# ║    - 需要 peft 库: from peft import LoraConfig, get_peft_model         ║
+# ║                                                                          ║
+# ║  Option C: 全量微调 (当前方式)                                           ║
+# ║  Option C: Full fine-tuning (current approach)                          ║
+# ║    - 适合 < 1B 参数的小模型                                              ║
+# ║    - Suitable for small models < 1B parameters                          ║
+# ║    - 需要更多 GPU 内存和训练数据                                         ║
+# ║    - Requires more GPU memory and training data                          ║
+# ║                                                                          ║
+# ╚═══════════════════════════════════════════════════════════════════════════╝
+# ══════════════════════════════════════════════════════════════════════════════
+
 import math, torch, torch.nn.functional as F
 from torch import nn
 from transformers.activations import ACT2FN
@@ -48,6 +108,15 @@ class MiniMindConfig(PretrainedConfig):
 #                                     MiniMind Model
 # 🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏
 class RMSNorm(torch.nn.Module):
+    """
+    RMS Layer Normalization / 均方根层归一化
+    
+    相比于 LayerNorm (均值为 0)，RMSNorm 只在均方根上做归一化，计算量更小。
+    Unlike LayerNorm (zero mean), RMSNorm normalizes by RMS only — faster.
+    
+    公式 / Formula:
+        RMSNorm(x) = weight * x / sqrt(mean(x²) + eps)
+    """
     def __init__(self, dim: int, eps: float = 1e-5):
         super().__init__()
         self.eps = eps
@@ -60,6 +129,20 @@ class RMSNorm(torch.nn.Module):
         return (self.weight * self.norm(x.float())).type_as(x)
 
 def precompute_freqs_cis(dim: int, end: int = int(32 * 1024), rope_base: float = 1e6, rope_scaling: dict = None):
+    """
+    预计算 RoPE (Rotary Position Embedding) 正余弦值。
+    Precompute RoPE cos/sin values for all positions.
+    
+    标准 RoPE:  θ_i = base^{-2i/d}
+    YaRN 扩展:   f'(i) = f(i) * ((1-γ) + γ/s)  其中 γ ∈ [0,1] 线性斜坡
+    
+    TODO: 如果升级到 Llama3，需要参考 Llama3 的 rope_scaling 实现
+    TODO: Llama3 uses different rope_scaling params — check before upgrading
+    
+    返回 / Returns:
+        freqs_cos: (end, dim) 余弦值 / Cosine values
+        freqs_sin: (end, dim) 正弦值 / Sine values
+    """
     freqs, attn_factor = 1.0 / (rope_base ** (torch.arange(0, dim, 2)[: (dim // 2)].float() / dim)), 1.0
     if rope_scaling is not None: # YaRN: f'(i) = f(i)((1-γ) + γ/s), where γ∈[0,1] is linear ramp
         orig_max, factor, beta_fast, beta_slow, attn_factor = (
@@ -89,6 +172,21 @@ def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
     return (x[:, :, :, None, :].expand(bs, slen, num_key_value_heads, n_rep, head_dim).reshape(bs, slen, num_key_value_heads * n_rep, head_dim))
 
 class Attention(nn.Module):
+    """
+    分组查询注意力 / Grouped-Query Attention (GQA)
+    
+    原理 / Principle:
+        8 个查询头共享 4 个 KV 头 (n_rep = 2)
+        8 query heads share 4 key-value heads
+        相比 MHA 减少 KV 缓存，相比 MQA 保留更多容量。
+        Saves KV cache vs MHA, more expressive than MQA.
+    
+    前/后 RoPE 归一化: QK 各自做 RMSNorm（提升稳定性）
+    Pre/post-RoPE normalization: per-head RMSNorm on Q and K
+    
+    TODO: 升级到 Llama/LLaMA 时，检查 QK 归一化的差异
+    TODO: Llama uses different normalization placement
+    """
     def __init__(self, config: MiniMindConfig):
         super().__init__()
         self.num_key_value_heads = config.num_attention_heads if config.num_key_value_heads is None else config.num_key_value_heads
@@ -146,6 +244,22 @@ class FeedForward(nn.Module):
         return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
 
 class MOEFeedForward(nn.Module):
+    """
+    混合专家前馈网络 / Mixture-of-Experts FFN
+    
+    原理 / Principle:
+        路由器 (gate) 为每个 token 选择 top-1 专家。
+        Router selects top-1 expert per token.
+        只有被选中的专家参与计算，节约 FLOPs。
+        Only selected experts compute — saves FLOPs.
+    
+    辅助损失 / Auxiliary Loss (load balancing):
+        loss = num_experts * coef * (load * avg_score).sum()
+        鼓励均匀路由到所有专家 / Encourages balanced expert utilization
+    
+    TODO: 如果增加 num_experts_per_tok > 1，需要调整路由和损失
+    TODO: Top-2 routing requires modified loss formulation
+    """
     def __init__(self, config: MiniMindConfig):
         super().__init__()
         self.config = config
@@ -176,6 +290,18 @@ class MOEFeedForward(nn.Module):
         return y.view(batch_size, seq_len, hidden_dim)
 
 class MiniMindBlock(nn.Module):
+    """
+    Transformer 块 / Transformer Block
+    
+    结构 / Structure:
+        x → RMSNorm → Self-Attention → + → RMSNorm → FFN → + → out
+    
+    简化 Pre-Norm 结构：
+    Simplified Pre-Norm (norm before each sublayer, then residual)
+    
+    TODO: 升级到 Llama3 时，检查中间大小和激活函数差异
+    TODO: Llama3 uses different intermediate_size — check before upgrade
+    """
     def __init__(self, layer_id: int, config: MiniMindConfig):
         super().__init__()
         self.self_attn = Attention(config)
@@ -194,6 +320,15 @@ class MiniMindBlock(nn.Module):
         return hidden_states, present_key_value
 
 class MiniMindModel(nn.Module):
+    """
+    MiniMind 主干网络 / MiniMind Backbone
+    
+    结构 / Structure:
+        Embed(dim) → Dropout → N×MiniMindBlock → RMSNorm → out
+    
+    TODO: 升级到 Qwen3/Llama3 时，替换为 HuggingFace 的预训练模型
+    TODO: When upgrading to Qwen3/Llama3, replace with pretrained HF model
+    """
     def __init__(self, config: MiniMindConfig):
         super().__init__()
         self.config = config
@@ -232,6 +367,17 @@ class MiniMindModel(nn.Module):
         return hidden_states, presents, aux_loss
 
 class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
+    """
+    MiniMind 语言模型: 主干 + lm_head + loss + generate
+    MiniMind Causal LM: backbone + lm_head + loss + generate
+    
+    Weight tying: lm_head.weight = model.embed_tokens.weight
+    输出 embedding 和输入 embedding 共享参数，减少参数量。
+    Shared input/output embeddings reduces parameter count.
+    
+    TODO: 升级到 Qwen/Llama 时，改用 HF 的 LlamaForCausalLM
+    TODO: When upgrading to Qwen/Llama, use LlamaForCausalLM directly
+    """
     config_class = MiniMindConfig
     _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
     def __init__(self, config: MiniMindConfig = None):
